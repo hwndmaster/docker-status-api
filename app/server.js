@@ -1834,6 +1834,137 @@ app.post("/restart/:name", makeLifecycleHandler("restart", "/restart?t=10"));
 /*  /logs-view/:name — standalone log window (opened via window.open) */
 /* ------------------------------------------------------------------ */
 
+// Browser-side ANSI → HTML converter, injected into the log window.
+//
+// Many containers colourise their output with ANSI escape sequences
+// (Emby, anything built on NestJS/chalk, ...). A terminal turns
+// "ESC[32m" into green; a browser renders nothing for the ESC byte and
+// leaves the "[32m" behind as visible noise. So we parse SGR colour
+// codes into styled spans and drop every other escape sequence.
+//
+// Written with String.raw: this text is injected verbatim into a page
+// built from a template literal, and String.raw keeps the regex
+// backslashes single instead of forcing every "\x1b" to be written as
+// "\\x1b". Do not use ${...} or backticks in here.
+const ANSI_TO_HTML_JS = String.raw`
+    // ANSI palette tuned for this window's dark background. Note colour 30
+    // ("black"): apps such as Emby use it for punctuation, and rendering it
+    // as actual black would be invisible here, so it maps to a mid grey.
+    var ANSI = {
+      30: '#6b7280', 31: '#ef5350', 32: '#4caf50', 33: '#ffb300',
+      34: '#61afef', 35: '#c678dd', 36: '#56b6c2', 37: '#c4cbd8',
+      90: '#8a97ab', 91: '#ff8a80', 92: '#7fd684', 93: '#ffd54f',
+      94: '#82c4ff', 95: '#dda0ec', 96: '#7fd8e3', 97: '#ffffff'
+    };
+
+    function ansiClamp(x) { return Math.max(0, Math.min(255, x | 0)); }
+    function ansiRgb(r, g, b) {
+      return 'rgb(' + ansiClamp(r) + ',' + ansiClamp(g) + ',' + ansiClamp(b) + ')';
+    }
+
+    // xterm-256: 0-15 standard, 16-231 a 6x6x6 cube, 232-255 greyscale.
+    function ansi256(n) {
+      n = n | 0;
+      if (n < 16) return ANSI[n < 8 ? 30 + n : 82 + n];
+      if (n < 232) {
+        var c = n - 16, L = [0, 95, 135, 175, 215, 255];
+        return ansiRgb(L[Math.floor(c / 36) % 6], L[Math.floor(c / 6) % 6], L[c % 6]);
+      }
+      var v = 8 + (Math.min(n, 255) - 232) * 10;
+      return ansiRgb(v, v, v);
+    }
+
+    var HTML_ESC = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+    function escHtml(s) {
+      return s.replace(/[&<>"']/g, function (ch) { return HTML_ESC[ch]; });
+    }
+
+    function ansiState() {
+      return { fg: null, bg: null, bold: false, dim: false, italic: false, underline: false, reverse: false };
+    }
+
+    // Apply one SGR sequence's parameters to the running style state.
+    function applySgr(st, params) {
+      var codes = params === '' ? [0] : params.split(';').map(function (p) {
+        var n = parseInt(p, 10);
+        return isNaN(n) ? 0 : n;
+      });
+      for (var i = 0; i < codes.length; i++) {
+        var n = codes[i];
+        if (n === 0) { var fresh = ansiState(); for (var k in fresh) st[k] = fresh[k]; }
+        else if (n === 1) st.bold = true;
+        else if (n === 2) st.dim = true;
+        else if (n === 3) st.italic = true;
+        else if (n === 4) st.underline = true;
+        else if (n === 7) st.reverse = true;
+        else if (n === 22) { st.bold = false; st.dim = false; }
+        else if (n === 23) st.italic = false;
+        else if (n === 24) st.underline = false;
+        else if (n === 27) st.reverse = false;
+        else if (n === 39) st.fg = null;
+        else if (n === 49) st.bg = null;
+        else if ((n >= 30 && n <= 37) || (n >= 90 && n <= 97)) st.fg = ANSI[n];
+        else if ((n >= 40 && n <= 47) || (n >= 100 && n <= 107)) st.bg = ANSI[n - 10];
+        else if (n === 38 || n === 48) {
+          // Extended colour: 5;<n> = 256-colour, 2;<r>;<g>;<b> = truecolor.
+          var key = n === 38 ? 'fg' : 'bg';
+          if (codes[i + 1] === 5) { st[key] = ansi256(codes[i + 2]); i += 2; }
+          else if (codes[i + 1] === 2) { st[key] = ansiRgb(codes[i + 2], codes[i + 3], codes[i + 4]); i += 4; }
+        }
+      }
+    }
+
+    function ansiStyle(st) {
+      var fg = st.fg, bg = st.bg;
+      if (st.reverse) { var t = fg; fg = bg || '#16191f'; bg = t || '#c4cbd8'; }
+      var s = '';
+      if (fg) s += 'color:' + fg + ';';
+      if (bg) s += 'background:' + bg + ';';
+      if (st.bold) s += 'font-weight:600;';
+      if (st.dim) s += 'opacity:.65;';
+      if (st.italic) s += 'font-style:italic;';
+      if (st.underline) s += 'text-decoration:underline;';
+      return s;
+    }
+
+    function ansiSpan(chunk, st) {
+      if (!chunk) return '';
+      var s = ansiStyle(st);
+      return s ? '<span style="' + s + '">' + escHtml(chunk) + '</span>' : escHtml(chunk);
+    }
+
+    // SGR (captured, applied) | any other CSI | OSC | 2-byte + charset
+    // escapes | stray BEL. Everything matched but not captured is discarded.
+    // The OSC branch also accepts end-of-line as a terminator so an
+    // unterminated title sequence doesn't leak its payload as text.
+    var ANSI_RE = /\x1b\[([0-9;:]*)m|\x1b\[[0-9;:<=>?]*[ -\/]*[@-~]|\x1b\][\s\S]*?(?:\x07|\x1b\\|$)|\x1b[@-Z\\-_]|\x1b[ -\/]+[0-~]|\x07/g;
+
+    function ansiLineToHtml(line) {
+      var st = ansiState(), out = '', last = 0, m;
+      ANSI_RE.lastIndex = 0;
+      while ((m = ANSI_RE.exec(line))) {
+        out += ansiSpan(line.slice(last, m.index), st);
+        last = ANSI_RE.lastIndex;
+        if (m[1] !== undefined) applySgr(st, m[1]);
+      }
+      return out + ansiSpan(line.slice(last), st);
+    }
+
+    // Colour state is reset per line, so a logger that forgets its reset
+    // can't bleed its colour across the rest of the window. Stray C0
+    // control bytes are dropped too - excluding ESC (0x1b) and BEL (0x07),
+    // which the escape grammar above consumes (BEL terminates OSC).
+    function ansiToHtml(text) {
+      return String(text)
+        .replace(/\r\n/g, '\n')
+        .replace(/\r/g, '')
+        .replace(/[\x00-\x06\x08\x0b\x0c\x0e-\x1a\x1c-\x1f\x7f]/g, '')
+        .split('\n')
+        .map(ansiLineToHtml)
+        .join('\n');
+    }
+`;
+
 // The dashboard is embedded as an iframe inside Dashy, so an in-page modal
 // gets clipped to the iframe. Logs instead open in a real separate window
 // pointed at this route. Being same-origin as /dashboard, the page can
@@ -1889,6 +2020,7 @@ app.get("/logs-view/:name", (req, res) => {
   </header>
   <pre id="log">Loading...</pre>
   <script>
+${ANSI_TO_HTML_JS}
     var NAME = ${jsName};
     var SERVER = ${jsServer};
     var pre = document.getElementById('log');
@@ -1909,7 +2041,10 @@ app.get("/logs-view/:name", (req, res) => {
           pre.textContent = 'Error: ' + (res.data.error || res.statusText);
           return;
         }
-        pre.textContent = res.data.logs || '(no log output in the selected window)';
+        // ansiToHtml escapes the log text itself, so assigning innerHTML
+        // here is safe for untrusted container output.
+        if (res.data.logs) pre.innerHTML = ansiToHtml(res.data.logs);
+        else pre.textContent = '(no log output in the selected window)';
         pre.scrollTop = pre.scrollHeight;
       }).catch(function (e) {
         pre.textContent = 'Error: ' + e.message;
