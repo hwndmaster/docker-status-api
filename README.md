@@ -13,6 +13,7 @@ The API reads the following environment variables from app/server.js.
 | EXCLUDE_NAMES | No | empty | immich_postgres,some_other | Comma-separated exact container names to exclude from results. |
 | GHCR_TOKENS | No | empty | ghcr.io/hwndmaster=<br>ghp_xxx,ghcr.io/acme=ghp_yyy | Comma-separated prefix=token pairs used for authenticated GHCR requests and private-image pulls. Longest matching image prefix wins. |
 | ENABLE_TIMING_LOGS | No | true (anything except 0) | 1 | Enables timing logs for /containers and per-container resolution. Set to 0 to disable timing logs. |
+| INCLUDE_PRERELEASES | No | false | 1 | Include pre-release versions (beta, rc, alpha, preview, canary, nightly, snapshot, dev, ...) when resolving the latest version. Off by default, so the Latest column and the Update button track stable releases only. A container already running a pre-release keeps seeing pre-releases regardless of this setting, so it is never offered a downgrade. |
 | REGISTRY_HTTP_TIMEOUT_MS | No | 4000 | 3000 | Per HTTPS request timeout (ms) for registry calls such as GHCR token and tags endpoints. |
 | GHCR_LATEST_CHAIN_TIMEOUT_MS | No | 6000 | 5000 | Total timeout (ms) for the full GHCR latest-created lookup chain (token + manifest + optional config blob). |
 | GHCR_LATEST_CREATED_TTL_MS | No | 300000 (5 minutes) | 120000 | Cache TTL (ms) for GHCR latest-created timestamps. Set to 0 to disable this cache. |
@@ -29,6 +30,7 @@ environment:
   EXCLUDE_NAMES: immich_postgres
   GHCR_TOKENS: ghcr.io/hwndmaster=ghp_xxx
   ENABLE_TIMING_LOGS: "1"
+  INCLUDE_PRERELEASES: "0"
   REGISTRY_HTTP_TIMEOUT_MS: "4000"
   GHCR_LATEST_CHAIN_TIMEOUT_MS: "6000"
   GHCR_LATEST_CREATED_TTL_MS: "300000"

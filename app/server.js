@@ -57,6 +57,15 @@ console.log(`  GHCR_TOKENS: ${Object.keys(GHCR_TOKENS).join(", ") || "None"}`);
 
 const ENABLE_TIMING_LOGS = process.env.ENABLE_TIMING_LOGS !== "0";
 
+// Pre-release tags (beta / rc / alpha / preview / ...) are excluded from
+// "latest" by default, so the dashboard tracks stable releases only. Set
+// to 1 to track pre-releases as well. Note this only affects what we
+// ADVERTISE as available: a container already running a pre-release keeps
+// seeing pre-releases regardless, otherwise we'd be offering a downgrade.
+const INCLUDE_PRERELEASES =
+  process.env.INCLUDE_PRERELEASES === "1" ||
+  process.env.INCLUDE_PRERELEASES === "true";
+
 function parsePositiveInt(value, fallback) {
   const parsed = Number.parseInt(value, 10);
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
@@ -96,6 +105,7 @@ function logTiming(scope, step, ms, details = "") {
 }
 
 console.log(`  ENABLE_TIMING_LOGS: ${ENABLE_TIMING_LOGS}`);
+console.log(`  INCLUDE_PRERELEASES: ${INCLUDE_PRERELEASES}`);
 console.log(`  REGISTRY_HTTP_TIMEOUT_MS: ${REGISTRY_HTTP_TIMEOUT_MS}`);
 console.log(`  GHCR_LATEST_CHAIN_TIMEOUT_MS: ${GHCR_LATEST_CHAIN_TIMEOUT_MS}`);
 console.log(`  GHCR_LATEST_CREATED_TTL_MS: ${GHCR_LATEST_CREATED_TTL_MS}`);
@@ -618,6 +628,12 @@ async function fetchGitHubLatestReleaseTag(repoSlug) {
   }
   const tag = body?.tag_name;
   if (!tag || guessTagPattern(tag) === "unknown") return null;
+  // /releases/latest already skips releases FLAGGED as pre-release, but
+  // plenty of maintainers publish "v2.0.0-rc1" as a full release without
+  // ticking that box, so screen the tag name too. This endpoint can never
+  // return a pre-release channel anyway, so nothing is lost by filtering
+  // here rather than per-container.
+  if (isPreRelease(tag)) return null;
   return tag;
 }
 
@@ -668,7 +684,7 @@ async function getGhcrManifestInfoCached(image, pat) {
 
 // Resolve the latest available version for a GHCR image. Returns a version
 // string or null when nothing trustworthy was found.
-async function getGhcrLatestVersion(image, sourceUrl, pat) {
+async function getGhcrLatestVersion(image, sourceUrl, pat, allowPrerelease = false) {
   const repoSlug = parseGitHubRepo(sourceUrl);
   if (repoSlug) {
     const releaseTag = await cachedLookup(
@@ -681,8 +697,13 @@ async function getGhcrLatestVersion(image, sourceUrl, pat) {
     if (releaseTag) return releaseTag;
   }
 
+  // Manifest-annotation fallback. Filtered here rather than inside
+  // fetchGhcrManifestInfo because that result is cached and shared with the
+  // digest check, which must stay independent of the pre-release policy.
   const info = await getGhcrManifestInfoCached(image, pat);
-  return info?.version || null;
+  const version = info?.version || null;
+  if (version && !allowPrerelease && isPreRelease(version)) return null;
+  return version;
 }
 
 // Fetch the creation timestamp of the latest manifest from GHCR.
@@ -850,6 +871,30 @@ function isVersionTag(tag) {
   // PR/branch builds: pr-1543, build-123
   if (/^[a-zA-Z]{2,}-\d/.test(tag)) return false;
   return /\d/.test(tag);
+}
+
+// Pre-release / preview markers, matched as a delimited token so
+// "1.2.3-beta.1", "2.0.0rc1", "4.1_alpha" and "3.0.0-preview.2" are all
+// caught, while stable builds that merely contain those letters are not
+// ("2.0.0-ls142", "1.2.3-alpine", "1.0.0-devel"). Longer alternatives are
+// listed before their prefixes so "preview" wins over "pre".
+//
+// Deliberately NOT folded into isVersionTag(): that predicate also decides
+// which tag names describe the INSTALLED image, and a container actually
+// running a beta must keep reporting that beta as its current version.
+const PRERELEASE_RE =
+  /(?:^|[-._+]|\d)(alpha|beta|rc|preview|pre|canary|nightly|snapshot|dev|unstable|experimental|insiders?|eap)(?![a-z])/i;
+
+function isPreRelease(tag) {
+  return typeof tag === "string" && PRERELEASE_RE.test(tag);
+}
+
+// Whether pre-release versions should be offered for a container whose
+// installed version is `installedVersion`. Someone already on a
+// pre-release stays on that channel — hiding them there would advertise
+// the older stable release as an "update", i.e. a silent downgrade.
+function allowsPrerelease(installedVersion) {
+  return INCLUDE_PRERELEASES || isPreRelease(installedVersion);
 }
 
 function normalizeTag(tag) {
@@ -1070,10 +1115,13 @@ async function getRegistryTags(image) {
 
 // Pure: pick the highest-versioned tag that matches the same versioning
 // pattern as the installed one (so we don't compare 1.2.3 to 20240501).
-function findLatestVersionTag(tags, installedVersion) {
+function findLatestVersionTag(tags, installedVersion, allowPrerelease = false) {
   const pattern = guessTagPattern(installedVersion);
   const candidates = tags
     .filter((t) => isVersionTag(t.name))
+    // Without this, "1.2.3-beta.1" parses to [1,2,3,1] and outranks the
+    // stable [1,2,3] it precedes.
+    .filter((t) => allowPrerelease || !isPreRelease(t.name))
     .filter((t) => pattern === "unknown" || guessTagPattern(t.name) === pattern)
     .map((t) => t.name)
     // Tie-break equal versions by shorter name so the plain tag wins over
@@ -1250,7 +1298,12 @@ async function resolveContainer(c, onTiming = null) {
       // falling back to the remote manifest's version annotation.
       if (!installedFromCreated) {
         const ghcrLatestStart = process.hrtime.bigint();
-        const latest = await getGhcrLatestVersion(image, sourceUrl, pat);
+        const latest = await getGhcrLatestVersion(
+          image,
+          sourceUrl,
+          pat,
+          allowsPrerelease(installedVersion)
+        );
         recordTiming("fetch-ghcr-latest-version", elapsedMs(ghcrLatestStart));
         console.log(`[resolve] ${name}: ghcrLatest=${latest}, installed=${installedVersion}`);
 
@@ -1279,6 +1332,19 @@ async function resolveContainer(c, onTiming = null) {
         : null;
       if (manifestInfo?.digest && localDigest) {
         pullUpdateAvailable = manifestInfo.digest !== localDigest;
+        // The tag moved, but it moved ONTO a pre-release: pulling would
+        // land this container on a beta/rc. Don't offer that as an update.
+        if (
+          pullUpdateAvailable &&
+          manifestInfo.version &&
+          !allowsPrerelease(installedVersion) &&
+          isPreRelease(manifestInfo.version)
+        ) {
+          console.log(
+            `[resolve] ${name}: tag ${extractTag(image)} now resolves to pre-release ${manifestInfo.version}; update suppressed`
+          );
+          pullUpdateAvailable = false;
+        }
         updateAvailable = updateAvailable || pullUpdateAvailable;
       }
       recordTiming(
@@ -1329,19 +1395,30 @@ async function resolveContainer(c, onTiming = null) {
           // Prefer the version tag sharing the remote tag's digest; fall
           // back to the highest version-shaped tag (some repos rebuild
           // "latest" without moving the version tags, so digests differ).
-          const mapped = remoteDigest
+          const allowPre = allowsPrerelease(installedVersion);
+          let mapped = remoteDigest
             ? findCurrentVersionByDigest(tags, remoteDigest)
             : null;
-          const latest = mapped || findLatestVersionTag(tags, installedVersion);
+          // The tag we'd pull now resolves to a pre-release — report the
+          // newest stable instead, and don't advertise the pull.
+          const pulledIsPre = Boolean(mapped) && !allowPre && isPreRelease(mapped);
+          if (pulledIsPre) {
+            console.log(
+              `[resolve] ${name}: tag ${pulledTag} now resolves to pre-release ${mapped}; update suppressed`
+            );
+            mapped = null;
+          }
+          const latest = mapped || findLatestVersionTag(tags, installedVersion, allowPre);
           if (latest) latestVersion = latest;
-          updateAvailable = Boolean(
-            remoteDigest && localDigest && remoteDigest !== localDigest
-          );
+          updateAvailable =
+            !pulledIsPre &&
+            Boolean(remoteDigest && localDigest && remoteDigest !== localDigest);
         }
         // Here the comparison IS the same-tag pull check.
         pullUpdateAvailable = updateAvailable;
       } else {
-        const latest = findLatestVersionTag(tags, installedVersion);
+        const allowPre = allowsPrerelease(installedVersion);
+        const latest = findLatestVersionTag(tags, installedVersion, allowPre);
         console.log(`[resolve] ${name}: pattern=${guessTagPattern(installedVersion)}, latestFound=${latest}`);
 
         if (latest) {
@@ -1355,6 +1432,17 @@ async function resolveContainer(c, onTiming = null) {
         const remoteDigest = tags.find((t) => t.name === extractTag(image))?.digest || null;
         if (remoteDigest && localDigest) {
           pullUpdateAvailable = remoteDigest !== localDigest;
+          // Pulling would move this container onto a pre-release build of
+          // its own tag (e.g. ":latest" republished as an rc) — suppress.
+          const pulledVersion = pullUpdateAvailable
+            ? findCurrentVersionByDigest(tags, remoteDigest)
+            : null;
+          if (pulledVersion && !allowPre && isPreRelease(pulledVersion)) {
+            console.log(
+              `[resolve] ${name}: tag ${extractTag(image)} now resolves to pre-release ${pulledVersion}; update suppressed`
+            );
+            pullUpdateAvailable = false;
+          }
           updateAvailable = updateAvailable || pullUpdateAvailable;
         }
       }
