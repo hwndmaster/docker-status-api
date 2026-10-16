@@ -18,6 +18,22 @@ The API reads the following environment variables from app/server.js.
 | GHCR_LATEST_CHAIN_TIMEOUT_MS | No | 6000 | 5000 | Total timeout (ms) for the full GHCR latest-created lookup chain (token + manifest + optional config blob). |
 | GHCR_LATEST_CREATED_TTL_MS | No | 300000 (5 minutes) | 120000 | Cache TTL (ms) for GHCR latest-created timestamps. Set to 0 to disable this cache. |
 
+## Updates
+
+The Update button (`POST /update/:name`) takes one of two paths:
+
+- **docker compose**: for a container created by compose whose compose files are readable inside docker-status-api. The images of the project's running services are pulled (with `GHCR_TOKENS` auth), then `docker compose up -d <running services>` recreates whatever differs from the compose file, so edits to env, ports, volumes or image tags are applied. Stopped services stay stopped.
+- **container copy**: for everything else. The image is pulled and the container is recreated from its current settings, minus the defaults it inherited from the old image. Compose-file edits are not applied; the dashboard says why compose was skipped.
+
+For the compose path, mount the directory holding the compose projects at the **same path** as on the host, so relative paths in the compose files resolve to the right host paths:
+
+```yaml
+volumes:
+  - /volume2/docker:/volume2/docker:ro
+```
+
+`/debug/<container>` shows under `composeUpdate` which path an update would take. Docker Desktop for Windows records `C:\...` paths, which aren't readable here, so those containers use the container copy. docker-status-api never updates its own container or project; run `docker compose up -d --build` for it on the host.
+
 ## Example
 
 Example docker-compose environment block:

@@ -1,6 +1,8 @@
 import express from "express";
 import http from "http";
 import https from "https";
+import { execFile } from "child_process";
+import { accessSync, constants as fsConstants, readFileSync } from "fs";
 
 const app = express();
 app.use(express.json());
@@ -214,7 +216,7 @@ const DOCKER_SOCKET = "/var/run/docker.sock";
 // GET helper kept for back-compat with callers that just want the parsed
 // JSON body. Doesn't enforce 2xx status codes — the daemon usually returns
 // JSON even for error responses, and existing callers cope.
-function dockerRequest(path) {
+function dockerRequest(path, timeoutMs = 0) {
   return new Promise((resolve, reject) => {
     const req = http.request(
       { socketPath: DOCKER_SOCKET, path, method: "GET" },
@@ -230,6 +232,11 @@ function dockerRequest(path) {
         });
       }
     );
+    if (timeoutMs > 0) {
+      req.setTimeout(timeoutMs, () =>
+        req.destroy(new Error(`Docker socket timeout after ${timeoutMs}ms (${path})`))
+      );
+    }
     req.on("error", reject);
     req.end();
   });
@@ -509,7 +516,7 @@ function httpGetJson(url, timeoutMs = 15000) {
   });
 }
 
-function httpPost(url) {
+function httpPost(url, timeoutMs = 60000) {
   return new Promise((resolve, reject) => {
     const parsed = new URL(url);
 
@@ -534,7 +541,7 @@ function httpPost(url) {
       }
     );
 
-    req.setTimeout(60000, () => {
+    req.setTimeout(timeoutMs, () => {
       req.destroy();
       reject(new Error(`Timeout proxying update request to ${url}`));
     });
@@ -1175,6 +1182,97 @@ function findCurrentVersionByDigest(tags, localDigest) {
 }
 
 /* ------------------------------------------------------------------ */
+/*  Container resource usage (CPU + memory)                           */
+/* ------------------------------------------------------------------ */
+
+// CPU% needs two readings. A plain stats?stream=false call gets its
+// baseline by blocking until the daemon's next 1 s collection tick — 1-2 s
+// per container, measured. Two one-shot readings (~50 ms each) taken this
+// far apart give the same figure in a fraction of the time.
+const CPU_SAMPLE_WINDOW_MS = 500;
+const STATS_TIMEOUT_MS = 3000;
+
+// Host RAM, fetched once. With no memory limit set, the daemon reports the
+// host total as the container's limit, so this tells the two cases apart.
+let hostMemTotalPromise = null;
+
+function getHostMemTotal() {
+  if (!hostMemTotalPromise) {
+    hostMemTotalPromise = dockerRequest("/info", STATS_TIMEOUT_MS)
+      .then((info) => info?.MemTotal || null)
+      .catch(() => {
+        hostMemTotalPromise = null; // retry on the next request
+        return null;
+      });
+  }
+  return hostMemTotalPromise;
+}
+
+function sampleContainerStats(id) {
+  return dockerRequest(
+    `/containers/${id}/stats?stream=false&one-shot=true`,
+    STATS_TIMEOUT_MS
+  );
+}
+
+// CPU + memory of a running container, computed the way `docker stats`
+// does. Returns null for non-running containers or when the daemon has no
+// figures (e.g. memory accounting disabled in the kernel, as on stock
+// Raspberry Pi OS). Never throws: resource usage must not fail the version
+// check it rides along with.
+async function getContainerStats(c) {
+  if (c.State !== "running") return null;
+  try {
+    const first = await sampleContainerStats(c.Id);
+    await new Promise((r) => setTimeout(r, CPU_SAMPLE_WINDOW_MS));
+    const [second, hostMem] = await Promise.all([
+      sampleContainerStats(c.Id),
+      getHostMemTotal(),
+    ]);
+
+    const mem = second?.memory_stats;
+    if (!mem?.usage) return null;
+    // Subtract reclaimable page cache (cgroup v1 key first, then v2) —
+    // raw usage makes databases and media servers look like they hold
+    // most of the host's RAM.
+    const st = mem.stats || {};
+    const cache =
+      [st.total_inactive_file, st.inactive_file].find(
+        (v) => v !== undefined && v < mem.usage
+      ) ?? 0;
+
+    const now = second.cpu_stats;
+    const then = first?.cpu_stats;
+    const onlineCpus =
+      now?.online_cpus || now?.cpu_usage?.percpu_usage?.length || null;
+    const systemDelta =
+      (now?.system_cpu_usage ?? 0) - (then?.system_cpu_usage ?? 0);
+    // 100% = one full core, the same convention as `docker stats`.
+    const cpuPercent =
+      then?.system_cpu_usage && onlineCpus && systemDelta > 0
+        ? Math.max(
+            0,
+            ((now.cpu_usage.total_usage - then.cpu_usage.total_usage) /
+              systemDelta) *
+              onlineCpus *
+              100
+          )
+        : null;
+
+    return {
+      cpuPercent: cpuPercent === null ? null : Math.round(cpuPercent * 100) / 100,
+      onlineCpus,
+      memUsedBytes: mem.usage - cache,
+      // Only sent for a real limit — that's what makes a container OOM-prone.
+      ...(hostMem && mem.limit < hostMem && { memLimitBytes: mem.limit }),
+    };
+  } catch (e) {
+    console.warn(`[stats] ${c.Names[0].replace(/^\//, "")}: ${e.message}`);
+    return null;
+  }
+}
+
+/* ------------------------------------------------------------------ */
 /*  Core: resolve one raw Docker container object → our format        */
 /* ------------------------------------------------------------------ */
 
@@ -1196,6 +1294,14 @@ async function resolveContainer(c, onTiming = null) {
 
   console.log(`[resolve] ${name}: image=${image}, tagVersion=${tagVersion}, isVersionTag=${isVersionTag(tagVersion)}`);
 
+  // Sampled concurrently with the version check below so the two overlap.
+  // With warm registry caches the sampling window is the longer of the two.
+  const statsStart = process.hrtime.bigint();
+  const statsPending = getContainerStats(c).then((stats) => {
+    recordTiming("container-stats", elapsedMs(statsStart));
+    return stats;
+  });
+
   const inspectStart = process.hrtime.bigint();
   const imageInfo = await getImageInfo(c.ImageID);
   recordTiming("inspect-image", elapsedMs(inspectStart));
@@ -1204,11 +1310,10 @@ async function resolveContainer(c, onTiming = null) {
   const sourceUrl = extractSourceUrlFromImageInfo(imageInfo, image);
   recordTiming("extract-source-url", elapsedMs(sourceStart));
 
-  // Updates work via the Docker engine API (pull + recreate) so we can
-  // refresh anything that's referenced by tag — no compose dir / file
-  // access required. Digest-pinned images can't be updated (nothing newer
-  // to pull for an immutable reference), and neither can non-running
-  // containers — the stop/remove/recreate flow assumes a running one.
+  // Anything referenced by tag can be updated (see /update). Digest-pinned
+  // images can't be (nothing newer to pull for an immutable reference),
+  // and neither can non-running containers — both update paths only touch
+  // what's running.
   const updatable =
     !image.startsWith("sha256:") &&
     !image.includes("@sha256:") &&
@@ -1453,6 +1558,8 @@ async function resolveContainer(c, onTiming = null) {
     error = e.message;
   }
 
+  const stats = await statsPending;
+
   const totalMs = elapsedMs(containerStart);
   recordTiming(
     "total",
@@ -1470,6 +1577,8 @@ async function resolveContainer(c, onTiming = null) {
     // Human status line ("Up 3 hours (healthy)", "Exited (1) 2 hours ago")
     // — the dashboard derives health / exit-code coloring from it.
     ...(c.Status && { statusText: c.Status }),
+    // CPU / memory snapshot; absent for non-running containers.
+    ...(stats && { stats }),
     image,
     ...(project && { project }),
     ...(sourceUrl && { sourceUrl }),
@@ -1658,7 +1767,219 @@ app.get("/all-containers", async (req, res) => {
 });
 
 /* ------------------------------------------------------------------ */
-/*  /update/:name — pull + restart a container via docker compose     */
+/*  Update helpers: docker compose, or a cleaned container copy       */
+/* ------------------------------------------------------------------ */
+
+const UPDATE_TIMEOUT_MS = 10 * 60 * 1000;
+
+// This server's own container, from the /etc/hostname bind mount Docker
+// sets up (…/containers/<id>/hostname). Updating it would stop this
+// process halfway through the update.
+const SELF_CONTAINER_ID = (() => {
+  try {
+    return readFileSync("/proc/self/mountinfo", "utf8")
+      .match(/\/containers\/([0-9a-f]{64})\//)?.[1] ?? null;
+  } catch {
+    return null;
+  }
+})();
+
+function badRequest(message) {
+  return Object.assign(new Error(message), { httpStatus: 400 });
+}
+
+// Only PATH/HOME/DOCKER_* are passed on: compose interpolates ${VAR} from
+// the process env ahead of a project's .env, so this server's own settings
+// and tokens must not leak into other projects.
+const COMPOSE_ENV = Object.fromEntries(
+  Object.entries(process.env).filter(
+    ([k]) => k === "PATH" || k === "HOME" || k.startsWith("DOCKER_")
+  )
+);
+
+function runCompose(projectArgs, command) {
+  return new Promise((resolve, reject) => {
+    execFile(
+      "docker",
+      ["compose", ...projectArgs, ...command],
+      { env: COMPOSE_ENV, timeout: UPDATE_TIMEOUT_MS, maxBuffer: 16 * 1024 * 1024 },
+      (err, stdout, stderr) => {
+        if (!err) return resolve(stdout);
+        const detail = stderr.trim().split("\n").slice(-5).join("\n") || err.message;
+        reject(new Error(`docker compose ${command[0]} failed: ${detail}`));
+      }
+    );
+  });
+}
+
+let composeCliPromise = null;
+
+function composeCliAvailable() {
+  composeCliPromise ??= runCompose([], ["version"]).then(
+    () => true,
+    (e) => {
+      console.warn(`[update] ${e.message}`);
+      return false;
+    }
+  );
+  return composeCliPromise;
+}
+
+// The compose arguments for a container's project, with paths as this
+// container sees them, or { reason } when compose can't be used for it.
+async function resolveComposeTarget(labels = {}) {
+  const project = labels["com.docker.compose.project"];
+  const workingDir = labels["com.docker.compose.project.working_dir"];
+  const configFiles = labels["com.docker.compose.project.config_files"];
+  if (!project || !workingDir || !configFiles) {
+    return { reason: "not created by docker compose" };
+  }
+  if (labels["com.docker.compose.oneoff"] === "True") {
+    return { reason: "one-off `docker compose run` container" };
+  }
+
+  // A compose-dir override relocates the project tree; re-base the files
+  // compose recorded under the host-native working dir onto it.
+  const dir = extractComposeDir(labels);
+  const rebase = (p) =>
+    dir !== workingDir && p.startsWith(workingDir)
+      ? dir + p.slice(workingDir.length).replace(/\\/g, "/")
+      : p;
+  const files = configFiles.split(",").map(rebase);
+  const envFiles = (labels["com.docker.compose.project.environment_file"] || "")
+    .split(",")
+    .filter(Boolean)
+    .map(rebase);
+
+  for (const f of [...files, ...envFiles]) {
+    try {
+      accessSync(f, fsConstants.R_OK);
+    } catch {
+      return { reason: `${f} is not readable from this container` };
+    }
+  }
+  if (!(await composeCliAvailable())) {
+    return { reason: "docker compose CLI is not installed in this container" };
+  }
+
+  return {
+    project,
+    args: [
+      "-p", project,
+      "--project-directory", dir,
+      ...files.flatMap((f) => ["-f", f]),
+      ...envFiles.flatMap((f) => ["--env-file", f]),
+    ],
+  };
+}
+
+// Brings a project in line with its compose file: pull, then `up -d`, so
+// compose recreates whatever drifted from the file (image, env, ports, ...).
+async function composeUpdate({ project, args }, force) {
+  const filter = encodeURIComponent(
+    JSON.stringify({ label: [`com.docker.compose.project=${project}`] })
+  );
+  const listProject = () => dockerRequest(`/containers/json?all=true&filters=${filter}`);
+
+  const before = await listProject();
+  if (SELF_CONTAINER_ID && before.some((c) => c.Id === SELF_CONTAINER_ID)) {
+    throw badRequest(`Project ${project} contains docker-status-api itself; update it on the host instead`);
+  }
+
+  // Only the running services: a project-wide `up` would also start the
+  // ones deliberately left stopped.
+  const services = [...new Set(
+    before
+      .filter((c) => c.State === "running" && c.Labels["com.docker.compose.oneoff"] !== "True")
+      .map((c) => c.Labels["com.docker.compose.service"])
+  )];
+
+  // Pull through the engine API, which carries the GHCR_TOKENS auth the
+  // CLI lacks; `up` then finds the images present. Digest-pinned and
+  // locally built images have nothing to pull.
+  const config = JSON.parse(
+    await runCompose(args, ["config", "--format", "json", ...services])
+  );
+  const images = [...new Set(
+    Object.values(config.services ?? {})
+      .filter((s) =>
+        s.image &&
+        !s.build &&
+        !s.image.includes("@sha256:") &&
+        !["never", "build"].includes(s.pull_policy)
+      )
+      .map((s) => s.image)
+  )];
+  for (const image of images) {
+    console.log(`[update] ${project}: pulling ${image}`);
+    await dockerPullImage(image, makeRegistryAuth(image, getGhcrToken(image)));
+    clearCachedTags(image);
+  }
+
+  console.log(`[update] ${project}: docker compose up -d ${services.join(" ")}`);
+  await runCompose(args, ["up", "-d", ...(force ? ["--force-recreate"] : []), ...services]);
+
+  const beforeIds = new Set(before.map((c) => c.Id));
+  const recreatedContainers = (await listProject())
+    .filter((c) => !beforeIds.has(c.Id))
+    .map((c) => c.Names[0].replace(/^\//, ""));
+  return { project, services, recreatedContainers };
+}
+
+// One compose run per project at a time; concurrent callers share it.
+const composeUpdatesInFlight = new Map();
+
+function composeUpdateOnce(target, force) {
+  if (!composeUpdatesInFlight.has(target.project)) {
+    composeUpdatesInFlight.set(
+      target.project,
+      composeUpdate(target, force).finally(() => composeUpdatesInFlight.delete(target.project))
+    );
+  }
+  return composeUpdatesInFlight.get(target.project);
+}
+
+// Docker bakes the image's defaults (env, labels, cmd, healthcheck, ...)
+// into a container's Config at create time. Copied onto a newer image they
+// would pin the OLD image's defaults, so whatever still matches the old
+// image is dropped and the new one supplies its own (Watchtower's rules).
+function stripImageDefaults(config, imageConfig, portBindings) {
+  const same = (a, b) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+  const without = (obj, defaults) =>
+    Object.fromEntries(Object.entries(obj ?? {}).filter(([k]) => !(k in (defaults ?? {}))));
+  const imageEnv = new Set(imageConfig.Env ?? []);
+
+  const out = {
+    ...config,
+    Env: (config.Env ?? []).filter((e) => !imageEnv.has(e)),
+    Labels: Object.fromEntries(
+      Object.entries(config.Labels ?? {}).filter(([k, v]) => imageConfig.Labels?.[k] !== v)
+    ),
+    Volumes: without(config.Volumes, imageConfig.Volumes),
+    // Published ports stay exposed whatever the new image declares.
+    ExposedPorts: {
+      ...without(config.ExposedPorts, imageConfig.ExposedPorts),
+      ...Object.fromEntries(Object.keys(portBindings ?? {}).map((p) => [p, {}])),
+    },
+  };
+  if (same(config.Entrypoint, imageConfig.Entrypoint)) {
+    out.Entrypoint = null;
+    if (same(config.Cmd, imageConfig.Cmd)) out.Cmd = null;
+  }
+  for (const k of ["WorkingDir", "User", "StopSignal"]) {
+    if (config[k] === imageConfig[k]) delete out[k];
+  }
+  if (config.Healthcheck && imageConfig.Healthcheck) {
+    const own = Object.fromEntries(
+      Object.entries(config.Healthcheck).filter(([k, v]) => !same(v, imageConfig.Healthcheck[k]))
+    );
+    out.Healthcheck = Object.keys(own).length ? own : null;
+  }
+  return out;
+}
+
+/* ------------------------------------------------------------------ */
+/*  /update/:name — pull + recreate a container (or its compose stack) */
 /* ------------------------------------------------------------------ */
 
 app.post("/update/:name", async (req, res) => {
@@ -1673,18 +1994,21 @@ app.post("/update/:name", async (req, res) => {
     }
     try {
       console.log(`[update] Proxying update of ${name} to ${remote.label} (${remote.url})`);
-      const { status, body } = await httpPost(`${remote.url}/update/${encodeURIComponent(name)}`);
+      const { status, body } = await httpPost(
+        `${remote.url}/update/${encodeURIComponent(name)}`,
+        UPDATE_TIMEOUT_MS
+      );
       return res.status(status).json(body);
     } catch (e) {
       return res.status(502).json({ error: `Failed to proxy update to ${remote.label}: ${e.message}` });
     }
   }
 
-  // Local update — Watchtower-style: pull the image via the Docker engine
-  // API, then if the digest changed, recreate the container in place using
-  // its existing Config + HostConfig + network attachments. No filesystem
-  // access to the project's compose tree is required: the daemon socket is
-  // the entire interface.
+  // Local update. A compose container whose project files are readable
+  // here goes through `docker compose`, so compose-file edits (env, ports,
+  // tags, ...) land too. Anything else is Watchtower-style: pull the image,
+  // then recreate the container from its own Config + HostConfig + network
+  // attachments, minus the old image's defaults.
   const force = req.query.force === "1" || req.query.force === "true";
 
   try {
@@ -1693,6 +2017,31 @@ app.post("/update/:name", async (req, res) => {
       c.Names.some((n) => n.replace(/^\//, "") === name)
     );
     if (!c) return res.status(404).json({ error: `Container not found: ${name}` });
+
+    const target = await resolveComposeTarget(c.Labels);
+    if (!target.reason) {
+      const result = await composeUpdateOnce(target, force);
+      const recreated = result.recreatedContainers.length > 0;
+      console.log(
+        `[update] ${name}: compose project ${result.project} — ` +
+          (recreated ? `recreated ${result.recreatedContainers.join(", ")}` : "nothing recreated")
+      );
+      return res.json({
+        ok: true,
+        name,
+        method: "compose",
+        recreated,
+        ...result,
+        ...(!recreated && { message: "Project already matches its compose file and images." }),
+      });
+    }
+    // Reported back so the dashboard can say the compose file wasn't used.
+    const composeSkipped = c.Labels?.["com.docker.compose.project"] ? target.reason : null;
+    if (composeSkipped) console.log(`[update] ${name}: compose not used — ${composeSkipped}`);
+
+    if (c.Id === SELF_CONTAINER_ID) {
+      throw badRequest(`${name} is docker-status-api itself; update it on the host instead`);
+    }
 
     // Inspect the current container so we have its full config to recreate
     // with — env vars, ports, mounts, restart policy, networks, labels, etc.
@@ -1725,11 +2074,15 @@ app.post("/update/:name", async (req, res) => {
       return res.json({
         ok: true,
         name,
+        method: "copy",
         recreated: false,
         imageId: newImageId,
         message: "Image already up to date — container left as-is.",
       });
     }
+
+    // Read before the old container goes, so the image is still in use.
+    const oldImage = await dockerRequest(`/images/${oldImageId}/json`);
 
     // 3) Stop the old container (skip if it's not running anyway), then
     //    remove it. We free the name so the new container can claim it.
@@ -1748,7 +2101,11 @@ app.post("/update/:name", async (req, res) => {
     const firstNetwork = networkNames[0];
 
     const createBody = {
-      ...inspect.Config,
+      ...stripImageDefaults(
+        inspect.Config,
+        oldImage?.Config ?? {},
+        inspect.HostConfig?.PortBindings
+      ),
       HostConfig: inspect.HostConfig,
     };
     if (firstNetwork) {
@@ -1786,14 +2143,16 @@ app.post("/update/:name", async (req, res) => {
     return res.json({
       ok: true,
       name,
+      method: "copy",
       recreated: true,
       oldImageId,
       newImageId,
       newContainerId: newId,
+      ...(composeSkipped && { composeSkipped }),
     });
   } catch (e) {
     console.error(`[update] ${name}: ${e.message}`);
-    return res.status(500).json({ error: e.message });
+    return res.status(e.httpStatus || 500).json({ error: e.message });
   }
 });
 
@@ -2181,8 +2540,11 @@ app.get("/dashboard", (req, res) => {
     .container-title.expanded::before { content: '▾'; }
     .server { color: #7a8fff; font-size: 11px; margin-top: 2px; }
     .members { color: #8a97ab; font-size: 11px; margin-top: 2px; }
-    .member { white-space: nowrap; }
-    .vname { color: #8da0bf; font-size: 11px; }
+    .metric { white-space: nowrap; }
+    .metric.na { color: #6b7a95; }
+    .metric.warn { color: #ff9800; }
+    .member-row > td { font-size: 12px; padding-top: 4px; padding-bottom: 4px; }
+    .member-name { padding-left: 14px; white-space: nowrap; }
     .status-dot {
       display: inline-block;
       width: 8px;
@@ -2332,9 +2694,15 @@ app.get("/dashboard", (req, res) => {
         margin: 0 0 4px 0;
       }
 
-      .versions {
+      .versions,
+      .metrics {
         flex: 1;
         min-width: 0;
+      }
+
+      .metric {
+        text-align: right;
+        white-space: normal;
       }
 
       .version {
@@ -2354,6 +2722,7 @@ app.get("/dashboard", (req, res) => {
       /* Detail row is its own block-level card in the mobile layout; pull it
          up so it reads as attached to the row it expands. */
       .detail-row.open { display: block; margin-top: -6px; }
+      .member-name { padding-left: 0; }
       .detail-panel { align-items: stretch; }
       .detail-panel .sep { display: none; }
       .btn-cmd { justify-content: center; flex: 1 1 auto; }
@@ -2365,12 +2734,13 @@ app.get("/dashboard", (req, res) => {
     <thead>
       <tr>
         <th>Container</th>
+        <th>CPU / Mem</th>
         <th>Current</th>
         <th>Latest</th>
         <th>Update</th>
       </tr>
     </thead>
-    <tbody id="tbody"><tr><td colspan="4" style="color:#555;padding:8px">Loading...</td></tr></tbody>
+    <tbody id="tbody"><tr><td colspan="5" style="color:#555;padding:8px">Loading...</td></tr></tbody>
   </table>
   <div class="toast" id="toast"></div>
 
@@ -2390,7 +2760,9 @@ app.get("/dashboard", (req, res) => {
     function esc(s) {
       const d = document.createElement('div');
       d.textContent = s == null ? '' : String(s);
-      return d.innerHTML;
+      // innerHTML leaves quotes alone; escape them too so the result is
+      // safe inside attribute values (title="...") as well.
+      return d.innerHTML.replace(/"/g, '&quot;').replace(/'/g, '&#39;');
     }
 
     // One row per compose project (per server); containers without a
@@ -2412,14 +2784,67 @@ app.get("/dashboard", (req, res) => {
       return [...map.values()];
     }
 
+    // Always a single line. A group whose members differ lists the distinct
+    // values; the per-container breakdown lives in the expanded member rows.
     function versionCell(g, field) {
       const unique = [...new Set(g.containers.map(c => c[field]))];
-      const lines = unique.length === 1
-        ? \`<div class='version'>\${esc(unique[0])}</div>\`
-        : g.containers
-            .map(c => \`<div class='version'><span class='vname'>\${esc(c.name)}:</span> \${esc(c[field])}</div>\`)
-            .join('');
-      return \`<div class='versions'>\${lines}</div>\`;
+      const title = g.containers.length > 1
+        ? g.containers.map(c => c.name + ': ' + c[field]).join('\\n')
+        : unique[0];
+      return \`<div class='versions'><div class='version' title="\${esc(title)}">\${esc(unique.join(', '))}</div></div>\`;
+    }
+
+    // Memory at or above this share of a container's OWN limit is flagged:
+    // that's where the kernel starts OOM-killing. Containers without a
+    // limit are only bounded by host RAM, so they're never flagged.
+    const MEM_WARN_RATIO = 0.9;
+
+    // Binary units, matching what \`docker stats\` prints.
+    function fmtBytes(b) {
+      const MiB = 1024 * 1024, GiB = MiB * 1024;
+      if (b >= GiB) return (b / GiB).toFixed(2) + ' GiB';
+      if (b >= MiB) return (b / MiB).toFixed(b >= 100 * MiB ? 0 : 1) + ' MiB';
+      return Math.round(b / 1024) + ' KiB';
+    }
+
+    function fmtUsage(cpuPercent, memBytes) {
+      const cpu = cpuPercent == null ? '–' : cpuPercent.toFixed(1) + '%';
+      return cpu + ' · ' + fmtBytes(memBytes);
+    }
+
+    function memWarn(s) {
+      return !!s.memLimitBytes && s.memUsedBytes >= s.memLimitBytes * MEM_WARN_RATIO;
+    }
+
+    function statsTitle(s) {
+      const cpu = s.cpuPercent == null
+        ? 'CPU: n/a'
+        : \`CPU: \${s.cpuPercent.toFixed(1)}% (\${(s.cpuPercent / 100).toFixed(2)} of \${s.onlineCpus} cores)\`;
+      const mem = s.memLimitBytes
+        ? \`Memory: \${fmtBytes(s.memUsedBytes)} of \${fmtBytes(s.memLimitBytes)} limit (\${Math.round(s.memUsedBytes / s.memLimitBytes * 100)}%)\`
+        : \`Memory: \${fmtBytes(s.memUsedBytes)} (no limit set)\`;
+      return cpu + '\\n' + mem;
+    }
+
+    // CPU / memory snapshot taken when the page loaded. A group row shows
+    // the stack total (Σ); the per-container figures live in the expanded
+    // member rows.
+    function resourceCell(g) {
+      const running = g.containers.filter(c => c.stats);
+      let line;
+      if (!running.length) {
+        line = \`<div class="metric na" title="Not running, or no stats reported">–</div>\`;
+      } else if (g.containers.length === 1) {
+        const s = running[0].stats;
+        line = \`<div class="metric\${memWarn(s) ? ' warn' : ''}" title="\${esc(statsTitle(s))}">\${fmtUsage(s.cpuPercent, s.memUsedBytes)}</div>\`;
+      } else {
+        const cpus = running.map(c => c.stats.cpuPercent).filter(v => v != null);
+        const totalCpu = cpus.length ? cpus.reduce((a, v) => a + v, 0) : null;
+        const totalMem = running.reduce((a, c) => a + c.stats.memUsedBytes, 0);
+        const anyWarn = running.some(c => memWarn(c.stats));
+        line = \`<div class="metric\${anyWarn ? ' warn' : ''}" title="Total of \${running.length} running of \${g.containers.length} containers">Σ \${fmtUsage(totalCpu, totalMem)}</div>\`;
+      }
+      return \`<div class="metrics">\${line}</div>\`;
     }
 
     // Map a container's state (+ health / exit code when present) to a
@@ -2454,11 +2879,18 @@ app.get("/dashboard", (req, res) => {
     // Container names are [a-zA-Z0-9_.-], so embedding them in the inline
     // onclick handlers below is safe once HTML-escaped.
 
-    // Clicking a row's title toggles the supplemental detail row beneath it.
+    // Clicking a row's title toggles the rows beneath it: one per member for
+    // a compose group, then the action panel.
     function toggleDetail(idx, el) {
-      const row = document.getElementById('detail-' + idx);
-      if (!row) return;
-      el.classList.toggle('expanded', row.classList.toggle('open'));
+      const rows = document.querySelectorAll(\`.detail-row[data-group="\${idx}"]\`);
+      if (!rows.length) return;
+      const open = !rows[0].classList.contains('open');
+      rows.forEach(r => r.classList.toggle('open', open));
+      el.classList.toggle('expanded', open);
+    }
+
+    function logButton(c, withName) {
+      return \`<button class="btn-cmd" onclick="openLogs('\${esc(c.name)}', '\${esc(c.server)}')">📄 Log\${withName ? ' ' + esc(c.name) : ''}</button>\`;
     }
 
     // Logs open in a real separate window — the dashboard is an iframe inside
@@ -2526,7 +2958,8 @@ app.get("/dashboard", (req, res) => {
     }
 
     // The expanded panel: whole-project lifecycle controls, the official-site
-    // link (moved here from the title), and one log button per container.
+    // link (moved here from the title), and — for a single container — its
+    // log button. Group members get theirs on their own member rows.
     function detailPanel(g, idx) {
       const anyRunning = g.containers.some(c => c.status === 'running');
       const anyStopped = g.containers.some(c => c.status !== 'running');
@@ -2545,11 +2978,28 @@ app.get("/dashboard", (req, res) => {
         ? \`<span class="sep"></span><a class="btn-cmd" href="\${esc(sourceUrl)}" target="_blank" rel="noopener">🔗 Open site</a>\`
         : '';
 
-      const logBtns = g.containers
-        .map(c => \`<button class="btn-cmd" onclick="openLogs('\${esc(c.name)}', '\${esc(c.server)}')">📄 Log \${esc(c.name)}</button>\`)
-        .join('');
+      const logBtn = g.containers.length === 1
+        ? \`<span class="sep"></span>\${logButton(g.containers[0], true)}\`
+        : '';
 
-      return \`<div class="detail-panel">\${controls}\${linkBtn}<span class="sep"></span>\${logBtns}</div>\`;
+      return \`<div class="detail-panel">\${controls}\${linkBtn}\${logBtn}</div>\`;
+    }
+
+    // Expanded breakdown row for one member of a compose group, aligned with
+    // the main table's columns.
+    function memberRow(c, idx) {
+      const solo = { containers: [c] };
+      const tr = document.createElement('tr');
+      tr.className = 'detail-row member-row';
+      tr.dataset.group = idx;
+      tr.innerHTML = \`
+        <td data-label="Container"><span class="member-name">\${statusDot(statusColor(c), c.statusText || c.status)}\${esc(c.name)}</span></td>
+        <td data-label="CPU / Mem">\${resourceCell(solo)}</td>
+        <td data-label="Current">\${versionCell(solo, 'currentVersion')}</td>
+        <td data-label="Latest">\${versionCell(solo, 'latestVersion')}</td>
+        <td data-label="Logs">\${logButton(c, false)}</td>
+      \`;
+      return tr;
     }
 
     function renderGroup(g, idx) {
@@ -2584,10 +3034,12 @@ app.get("/dashboard", (req, res) => {
           : acc,
         { color: statusColor(g.containers[0]), title: g.containers[0].statusText || g.containers[0].status }
       );
+      // Member status at a glance; names and per-container figures are in
+      // the expanded member rows.
       const members = g.containers.length > 1
         ? \`<div class="members">\${g.containers
-            .map(c => \`<span class="member">\${statusDot(statusColor(c), c.statusText || c.status)}\${esc(c.name)}</span>\`)
-            .join(', ')}</div>\`
+            .map(c => statusDot(statusColor(c), \`\${c.name}: \${c.statusText || c.status}\`))
+            .join('')} \${g.containers.length} containers</div>\`
         : '';
 
       tr.innerHTML = \`
@@ -2596,6 +3048,7 @@ app.get("/dashboard", (req, res) => {
           \${members}
           <div class="server">\${esc(g.server)}</div>
         </td>
+        <td data-label="CPU / Mem">\${resourceCell(g)}</td>
         <td data-label="Current">\${versionCell(g, 'currentVersion')}</td>
         <td data-label="Latest">\${versionCell(g, 'latestVersion')}</td>
         <td data-label="Update">\${updateCell}</td>
@@ -2603,10 +3056,13 @@ app.get("/dashboard", (req, res) => {
 
       const detail = document.createElement('tr');
       detail.className = 'detail-row';
-      detail.id = 'detail-' + idx;
-      detail.innerHTML = \`<td colspan="4">\${detailPanel(g, idx)}</td>\`;
+      detail.dataset.group = idx;
+      detail.innerHTML = \`<td colspan="5">\${detailPanel(g, idx)}</td>\`;
 
       frag.appendChild(tr);
+      if (g.containers.length > 1) {
+        g.containers.forEach(c => frag.appendChild(memberRow(c, idx)));
+      }
       frag.appendChild(detail);
       return frag;
     }
@@ -2626,12 +3082,13 @@ app.get("/dashboard", (req, res) => {
         })
         .catch(e => {
           document.getElementById('tbody').innerHTML =
-            \`<tr><td colspan="4" style="color:#f44336;padding:8px">Error: \${e.message}</td></tr>\`;
+            \`<tr><td colspan="5" style="color:#f44336;padding:8px">Error: \${e.message}</td></tr>\`;
         });
     }
 
     // Updates every updatable container of the group, one at a time (they
-    // may share networks/volumes — parallel recreates get racy).
+    // may share networks/volumes — parallel recreates get racy). A compose
+    // update covers the whole project, so the first one ends the loop.
     async function doUpdate(idx, btn) {
       const g = groups[idx];
       if (!g) return;
@@ -2640,6 +3097,8 @@ app.get("/dashboard", (req, res) => {
 
       let failed = 0;
       let recreated = 0;
+      let viaCompose = false;
+      let composeSkipped = null;
       for (let i = 0; i < targets.length; i++) {
         const c = targets[i];
         btn.innerHTML = targets.length > 1
@@ -2653,8 +3112,14 @@ app.get("/dashboard", (req, res) => {
           if (!res.ok) {
             failed++;
             showToast(\`\${c.name}: \${data.error || res.statusText}\`, true);
-          } else if (data.recreated) {
-            recreated++;
+          } else if (data.method === 'compose') {
+            // One compose run covers the whole project.
+            viaCompose = true;
+            recreated = data.recreatedContainers.length;
+            break;
+          } else {
+            if (data.recreated) recreated++;
+            composeSkipped = data.composeSkipped || composeSkipped;
           }
         } catch (e) {
           failed++;
@@ -2663,13 +3128,18 @@ app.get("/dashboard", (req, res) => {
       }
 
       if (!failed) {
-        if (!recreated) {
+        const note = composeSkipped ? \` (compose file not used: \${composeSkipped})\` : '';
+        if (viaCompose) {
+          showToast(recreated
+            ? \`\${g.title}: docker compose recreated \${recreated} container\${recreated > 1 ? 's' : ''}\`
+            : \`\${g.title}: already matches its compose file - nothing recreated\`);
+        } else if (!recreated) {
           // The server pulled but found nothing new (recreated: false).
           showToast(\`\${g.title}: already up to date - nothing new to pull\`);
         } else if (targets.length > 1) {
-          showToast(\`\${g.title}: updated \${recreated} of \${targets.length} containers\`);
+          showToast(\`\${g.title}: updated \${recreated} of \${targets.length} containers\${note}\`);
         } else {
-          showToast(\`\${g.title} updated successfully\`);
+          showToast(\`\${g.title} updated successfully\${note}\`);
         }
       }
       // Small delay to let Docker settle after restart
@@ -2703,6 +3173,8 @@ app.get("/debug/:name", async (req, res) => {
       imageLabels: imageInfo?.Config?.Labels ?? {},  // labels of the image
       created: imageInfo?.Created,
       composeDir: extractComposeDir(c.Labels, imageInfo),
+      // How /update would run: compose arguments, or why compose is skipped.
+      composeUpdate: await resolveComposeTarget(c.Labels),
     });
   } catch (err) {
     res.status(500).json({ error: err.message });

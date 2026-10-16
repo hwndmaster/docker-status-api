@@ -8,6 +8,9 @@ services:
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - ./app:/app
+      # Compose projects to update through `docker compose`, mounted at the
+      # same path as on the host (see README), e.g.:
+      # - /volume2/docker:/volume2/docker:ro
     ports:
       - "3000:3000"
     env_file:
