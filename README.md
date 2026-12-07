@@ -34,6 +34,21 @@ volumes:
 
 `/debug/<container>` shows under `composeUpdate` which path an update would take. Docker Desktop for Windows records `C:\...` paths, which aren't readable here, so those containers use the container copy. docker-status-api never updates its own container or project; run `docker compose up -d --build` for it on the host.
 
+## Resource usage
+
+Expanding a row shows, for each running container, what it has used since it last started:
+
+- **Disk**: bytes read from and written to block devices, with the daily average. A container averaging more than 10 GiB of writes a day, once it has run for an hour, gets ⚠ next to its name, so it stands out without expanding the row; hover over it for the figures.
+- **Net**: bytes received and sent on all of its interfaces, with the daily average.
+- **CPU**: the current usage, as in the CPU column, next to the average since start and the uptime. 100% is one full core.
+
+The figures are Docker's counters, so they restart from zero whenever the container restarts. Some writes are not counted:
+
+- Writes to a bind mount of a Windows path (`C:\...`) on Docker Desktop go through the file share, not a block device. Named volumes and the container's own filesystem live on Docker Desktop's virtual disk and are counted.
+- On a cgroup v1 host (`docker info` shows `Cgroup Version: 1`), buffered writes are mostly charged to the host rather than the container, so Disk write reads much lower than the truth. cgroup v2 hosts, including Docker Desktop, count them when the kernel flushes them to disk.
+
+Containers on the host network show no Net line: their traffic is the host's. Remote servers running an older docker-status-api send none of these figures, and their rows show only the buttons.
+
 ## Example
 
 Example docker-compose environment block:

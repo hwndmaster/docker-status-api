@@ -689,20 +689,23 @@ async function getGhcrManifestInfoCached(image, pat) {
   );
 }
 
+function getGitHubLatestReleaseTagCached(sourceUrl) {
+  const repoSlug = parseGitHubRepo(sourceUrl);
+  if (!repoSlug) return null;
+  return cachedLookup(
+    latestVersionCache,
+    latestVersionInFlight,
+    `github-release:${repoSlug}`,
+    CACHE_TTL_MS,
+    () => fetchGitHubLatestReleaseTag(repoSlug)
+  );
+}
+
 // Resolve the latest available version for a GHCR image. Returns a version
 // string or null when nothing trustworthy was found.
 async function getGhcrLatestVersion(image, sourceUrl, pat, allowPrerelease = false) {
-  const repoSlug = parseGitHubRepo(sourceUrl);
-  if (repoSlug) {
-    const releaseTag = await cachedLookup(
-      latestVersionCache,
-      latestVersionInFlight,
-      `github-release:${repoSlug}`,
-      CACHE_TTL_MS,
-      () => fetchGitHubLatestReleaseTag(repoSlug)
-    );
-    if (releaseTag) return releaseTag;
-  }
+  const releaseTag = await getGitHubLatestReleaseTagCached(sourceUrl);
+  if (releaseTag) return releaseTag;
 
   // Manifest-annotation fallback. Filtered here rather than inside
   // fetchGhcrManifestInfo because that result is cached and shared with the
@@ -713,7 +716,18 @@ async function getGhcrLatestVersion(image, sourceUrl, pat, allowPrerelease = fal
   return version;
 }
 
-// Fetch the creation timestamp of the latest manifest from GHCR.
+// Names a GHCR build that carries no version label: the source repo's
+// latest release, when the image repo has that release as a tag on exactly
+// this digest (metube tags every release), else null.
+async function findGhcrReleaseTagForDigest(image, sourceUrl, pat, digest) {
+  const releaseTag = await getGitHubLatestReleaseTagCached(sourceUrl);
+  if (!releaseTag) return null;
+  const { repo, name } = parseGhcrImage(image);
+  const info = await getGhcrManifestInfoCached(`ghcr.io/${repo}/${name}:${releaseTag}`, pat);
+  return info?.digest === digest ? releaseTag : null;
+}
+
+// Fetch the creation timestamp of the remote manifest of `tag` from GHCR.
 // Returns ISO 8601 truncated to seconds (e.g. "2026-05-07T09:06:30") or null.
 // Used for date-based images (e.g. personal repos without semver tags) where
 // multiple builds per day need to be distinguishable.
@@ -724,6 +738,7 @@ async function getGhcrLatestVersion(image, sourceUrl, pat, allowPrerelease = fal
 async function fetchGhcrLatestCreated(
   repo,
   name,
+  tag,
   pat,
   timeoutMs = GHCR_LATEST_CHAIN_TIMEOUT_MS
 ) {
@@ -738,7 +753,9 @@ async function fetchGhcrLatestCreated(
     return left;
   };
 
-  const token = await fetchGhcrBearerToken(repo, name, pat, remainingMs());
+  const token = pat
+    ? await fetchGhcrBearerToken(repo, name, pat, remainingMs())
+    : await fetchGhcrAnonToken(repo, name, remainingMs());
   if (!token) throw new Error(`Could not get GHCR token for ${repo}/${name}`);
 
   // Accept both single image manifests AND image indexes (multi-arch lists),
@@ -750,7 +767,7 @@ async function fetchGhcrLatestCreated(
     "application/vnd.docker.distribution.manifest.list.v2+json",
   ].join(",");
 
-  const manifestUrl = `https://ghcr.io/v2/${repo}/${name}/manifests/latest`;
+  const manifestUrl = `https://ghcr.io/v2/${repo}/${name}/manifests/${encodeURIComponent(tag)}`;
   const { body: top } = await httpsGet(manifestUrl, {
     Authorization: `Bearer ${token}`,
     Accept: acceptManifest,
@@ -820,6 +837,7 @@ async function getGhcrLatestCreatedCached(image, repo, name, pat) {
       const value = await fetchGhcrLatestCreated(
         repo,
         name,
+        extractTag(image),
         pat,
         GHCR_LATEST_CHAIN_TIMEOUT_MS
       );
@@ -1215,6 +1233,49 @@ function sampleContainerStats(id) {
   );
 }
 
+// When the container last started, in ms. Its disk, network and CPU counters
+// all restart from zero then, so this is what turns them into per-day
+// averages. Null on any failure: the totals are worth showing without it.
+async function getStartedAt(id) {
+  try {
+    const info = await dockerRequest(`/containers/${id}/json`, STATS_TIMEOUT_MS);
+    const t = Date.parse(info?.State?.StartedAt);
+    // A never-started container reports 0001-01-01.
+    return Number.isFinite(t) && t > 0 ? t : null;
+  } catch {
+    return null;
+  }
+}
+
+// Bytes the container's processes read from and wrote to block devices since
+// it started, summed over devices. cgroup v1 names the operations "Read" and
+// "Write" next to "Sync", "Async" and "Total"; cgroup v2 says "read" and
+// "write". Null when the daemon reports no block I/O accounting at all.
+function blkioTotals(blkio) {
+  const entries = blkio?.io_service_bytes_recursive;
+  if (!Array.isArray(entries)) return null;
+  let read = 0;
+  let write = 0;
+  for (const e of entries) {
+    const op = typeof e?.op === "string" ? e.op.toLowerCase() : "";
+    if (op === "read") read += e.value || 0;
+    else if (op === "write") write += e.value || 0;
+  }
+  return { read, write };
+}
+
+// Bytes received and sent on all of the container's interfaces since it
+// started. Null for host-network containers: their traffic is the host's.
+function networkTotals(networks) {
+  const ifaces =
+    networks && typeof networks === "object" ? Object.values(networks) : [];
+  if (!ifaces.length) return null;
+  return {
+    rx: ifaces.reduce((a, n) => a + (n?.rx_bytes || 0), 0),
+    tx: ifaces.reduce((a, n) => a + (n?.tx_bytes || 0), 0),
+  };
+}
+
 // CPU + memory of a running container, computed the way `docker stats`
 // does. Returns null for non-running containers or when the daemon has no
 // figures (e.g. memory accounting disabled in the kernel, as on stock
@@ -1225,9 +1286,10 @@ async function getContainerStats(c) {
   try {
     const first = await sampleContainerStats(c.Id);
     await new Promise((r) => setTimeout(r, CPU_SAMPLE_WINDOW_MS));
-    const [second, hostMem] = await Promise.all([
+    const [second, hostMem, startedAt] = await Promise.all([
       sampleContainerStats(c.Id),
       getHostMemTotal(),
+      getStartedAt(c.Id),
     ]);
 
     const mem = second?.memory_stats;
@@ -1259,12 +1321,30 @@ async function getContainerStats(c) {
           )
         : null;
 
+    // Cumulative since the container started: what it has cost so far, as
+    // opposed to the CPU% snapshot above. The dashboard divides by uptime for
+    // per-day averages.
+    const disk = blkioTotals(second.blkio_stats);
+    const net = networkTotals(second.networks);
+    const cpuNs = now?.cpu_usage?.total_usage;
+    // `read` is the daemon's sample time; fall back to ours if it's unset.
+    const readAt = Date.parse(second.read);
+    const sampledAt = readAt > 0 ? readAt : Date.now();
+    const uptimeSeconds =
+      startedAt && sampledAt > startedAt
+        ? Math.round((sampledAt - startedAt) / 1000)
+        : null;
+
     return {
       cpuPercent: cpuPercent === null ? null : Math.round(cpuPercent * 100) / 100,
       onlineCpus,
       memUsedBytes: mem.usage - cache,
       // Only sent for a real limit — that's what makes a container OOM-prone.
       ...(hostMem && mem.limit < hostMem && { memLimitBytes: mem.limit }),
+      ...(uptimeSeconds && { uptimeSeconds }),
+      ...(typeof cpuNs === "number" && { cpuSeconds: Math.round(cpuNs / 1e9) }),
+      ...(disk && { diskReadBytes: disk.read, diskWriteBytes: disk.write }),
+      ...(net && { netRxBytes: net.rx, netTxBytes: net.tx }),
     };
   } catch (e) {
     console.warn(`[stats] ${c.Names[0].replace(/^\//, "")}: ${e.message}`);
@@ -1457,6 +1537,27 @@ async function resolveContainer(c, onTiming = null) {
         elapsedMs(digestStart),
         `pullUpdate=${pullUpdateAvailable}`
       );
+
+      // No version label, so the installed "version" is a timestamp and
+      // latestVersion would just repeat it. Name the build the tag points
+      // at: the release GHCR carries on the same digest, else its creation
+      // time (only when that build is offered as an update).
+      if (installedFromCreated && manifestInfo?.digest) {
+        try {
+          const release = await findGhcrReleaseTagForDigest(image, sourceUrl, pat, manifestInfo.digest);
+          if (release) {
+            latestVersion = release;
+            if (manifestInfo.digest === localDigest) installedVersion = release;
+          } else if (pullUpdateAvailable) {
+            const { repo, name: imgName } = parseGhcrImage(image);
+            const { value } = await getGhcrLatestCreatedCached(image, repo, imgName, pat);
+            if (value) latestVersion = value;
+          }
+        } catch (e) {
+          console.warn(`[resolve] ${name}: naming the latest build failed: ${e.message}`);
+        }
+        console.log(`[resolve] ${name}: label-less build named installed=${installedVersion} latest=${latestVersion}`);
+      }
     } else if (!hasDigest(image)) {
       // Docker Hub: tag-based comparison. Also entered for
       // timestamp-fallback images (":latest" with no usable version
@@ -2543,6 +2644,7 @@ app.get("/dashboard", (req, res) => {
     .metric { white-space: nowrap; }
     .metric.na { color: #6b7a95; }
     .metric.warn { color: #ff9800; }
+    .write-warn { color: #ff9800; margin-left: 6px; cursor: help; }
     .member-row > td { font-size: 12px; padding-top: 4px; padding-bottom: 4px; }
     .member-name { padding-left: 14px; white-space: nowrap; }
     .status-dot {
@@ -2575,6 +2677,19 @@ app.get("/dashboard", (req, res) => {
       background: #2a3342;
       margin: 2px 4px;
     }
+    /* Cumulative usage since start, above the buttons of an expanded row. */
+    .io-stats {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+      gap: 6px 16px;
+      padding: 4px 2px 6px;
+      font-size: 12px;
+      color: #b8c2d3;
+    }
+    .io-name { color: #8a97ab; margin-bottom: 1px; }
+    .io-label { display: inline-block; min-width: 34px; color: #6b7a95; }
+    .io-stats .dim { color: #6b7a95; }
+    .io-stats .warn { color: #ff9800; }
     .btn-cmd {
       display: inline-flex;
       align-items: center;
@@ -2751,7 +2866,7 @@ app.get("/dashboard", (req, res) => {
       const t = document.getElementById('toast');
       t.textContent = msg;
       t.className = 'toast show' + (isError ? ' error' : '');
-      setTimeout(() => t.className = 'toast', 3000);
+      setTimeout(() => t.className = 'toast', 10000);
     }
 
     // Groups currently rendered; doUpdate() looks them up by index.
@@ -2801,7 +2916,8 @@ app.get("/dashboard", (req, res) => {
 
     // Binary units, matching what \`docker stats\` prints.
     function fmtBytes(b) {
-      const MiB = 1024 * 1024, GiB = MiB * 1024;
+      const MiB = 1024 * 1024, GiB = MiB * 1024, TiB = GiB * 1024;
+      if (b >= TiB) return (b / TiB).toFixed(2) + ' TiB';
       if (b >= GiB) return (b / GiB).toFixed(2) + ' GiB';
       if (b >= MiB) return (b / MiB).toFixed(b >= 100 * MiB ? 0 : 1) + ' MiB';
       return Math.round(b / 1024) + ' KiB';
@@ -2845,6 +2961,91 @@ app.get("/dashboard", (req, res) => {
         line = \`<div class="metric\${anyWarn ? ' warn' : ''}" title="Total of \${running.length} running of \${g.containers.length} containers">Σ \${fmtUsage(totalCpu, totalMem)}</div>\`;
       }
       return \`<div class="metrics">\${line}</div>\`;
+    }
+
+    // A container writing more than this per day, on average since it
+    // started, gets ⚠ next to its name and its write figure highlighted in
+    // the expanded row: on an SSD that is wear worth knowing about.
+    const DISK_WRITE_WARN_PER_DAY = 10 * 1024 * 1024 * 1024;
+
+    function perDay(bytes, s) {
+      return s.uptimeSeconds ? bytes / (s.uptimeSeconds / 86400) : null;
+    }
+
+    // Not judged in a container's first hour: start-up writes (migrations,
+    // model downloads) extrapolated to a whole day would flag almost anything.
+    const WRITE_WARN_MIN_UPTIME_S = 3600;
+
+    // Average daily writes since start, when they reach the threshold.
+    function heavyWrites(s) {
+      if (!s || s.diskWriteBytes == null || !(s.uptimeSeconds >= WRITE_WARN_MIN_UPTIME_S)) return null;
+      const day = perDay(s.diskWriteBytes, s);
+      return day != null && day >= DISK_WRITE_WARN_PER_DAY ? day : null;
+    }
+
+    function fmtUptime(seconds) {
+      const d = Math.floor(seconds / 86400);
+      const h = Math.floor(seconds % 86400 / 3600);
+      const m = Math.floor(seconds % 3600 / 60);
+      return d ? \`\${d}d \${h}h\` : h ? \`\${h}h \${m}m\` : \`\${m}m\`;
+    }
+
+    // "2.56 TiB (49.2 GiB/day)": the total since start, plus the daily
+    // average once the start time is known.
+    function fmtTotal(bytes, s) {
+      const day = perDay(bytes, s);
+      return fmtBytes(bytes) + (day == null ? '' : \` <span class="dim">(\${fmtBytes(day)}/day)</span>\`);
+    }
+
+    // Disk, network and CPU of one running container since it started. Old
+    // servers send none of these figures; their containers get no lines.
+    function ioLines(s) {
+      const lines = [];
+      if (s.diskWriteBytes != null) {
+        const warn = heavyWrites(s) != null;
+        lines.push(\`<span class="io-label">Disk</span>read \${fmtTotal(s.diskReadBytes, s)} · <span\${warn ? ' class="warn"' : ''}>write \${fmtTotal(s.diskWriteBytes, s)}</span>\`);
+      }
+      if (s.netRxBytes != null) {
+        lines.push(\`<span class="io-label">Net</span>in \${fmtTotal(s.netRxBytes, s)} · out \${fmtTotal(s.netTxBytes, s)}\`);
+      }
+      if (s.uptimeSeconds) {
+        const now = s.cpuPercent == null ? 'n/a' : s.cpuPercent.toFixed(1) + '%';
+        // Same convention as the CPU column: 100% = one full core.
+        const avg = s.cpuSeconds == null ? 'n/a' : (s.cpuSeconds / s.uptimeSeconds * 100).toFixed(1) + '%';
+        lines.push(\`<span class="io-label">CPU</span>now \${now} · average \${avg} <span class="dim">(up \${fmtUptime(s.uptimeSeconds)})</span>\`);
+      }
+      return lines;
+    }
+
+    // ⚠ after a row's name when any of its containers writes more than
+    // DISK_WRITE_WARN_PER_DAY, so heavy writers show without expanding.
+    // Text presentation (U+FE0E) so it takes the warning colour rather than
+    // rendering as a platform emoji.
+    function writeWarnMark(containers) {
+      const lines = containers
+        .map(c => ({ c, day: heavyWrites(c.stats) }))
+        .filter(x => x.day != null)
+        .map(({ c, day }) =>
+          \`\${containers.length > 1 ? c.name + ': ' : ''}\${fmtBytes(day)}/day (\${fmtBytes(c.stats.diskWriteBytes)} in \${fmtUptime(c.stats.uptimeSeconds)})\`);
+      if (!lines.length) return '';
+      const title = \`Disk writes above \${fmtBytes(DISK_WRITE_WARN_PER_DAY)}/day on average since start:\\n\${lines.join('\\n')}\`;
+      return \`<span class="write-warn" title="\${esc(title)}">&#x26A0;&#xFE0E;</span>\`;
+    }
+
+    // Per running container of the group, named when there is more than one.
+    function ioPanel(g) {
+      const blocks = g.containers
+        .filter(c => c.stats)
+        .map(c => {
+          const lines = ioLines(c.stats);
+          if (!lines.length) return '';
+          const name = g.containers.length > 1 ? \`<div class="io-name">\${esc(c.name)}</div>\` : '';
+          return \`<div class="io-block">\${name}\${lines.map(l => \`<div>\${l}</div>\`).join('')}</div>\`;
+        })
+        .filter(Boolean);
+      return blocks.length
+        ? \`<div class="io-stats" title="Totals since each container last started; per-day figures average over that time">\${blocks.join('')}</div>\`
+        : '';
     }
 
     // Map a container's state (+ health / exit code when present) to a
@@ -2993,7 +3194,7 @@ app.get("/dashboard", (req, res) => {
       tr.className = 'detail-row member-row';
       tr.dataset.group = idx;
       tr.innerHTML = \`
-        <td data-label="Container"><span class="member-name">\${statusDot(statusColor(c), c.statusText || c.status)}\${esc(c.name)}</span></td>
+        <td data-label="Container"><span class="member-name">\${statusDot(statusColor(c), c.statusText || c.status)}\${esc(c.name)}\${writeWarnMark([c])}</span></td>
         <td data-label="CPU / Mem">\${resourceCell(solo)}</td>
         <td data-label="Current">\${versionCell(solo, 'currentVersion')}</td>
         <td data-label="Latest">\${versionCell(solo, 'latestVersion')}</td>
@@ -3044,7 +3245,7 @@ app.get("/dashboard", (req, res) => {
 
       tr.innerHTML = \`
         <td data-label="Container">
-          <div>\${statusDot(worst.color, worst.title)}\${label}</div>
+          <div>\${statusDot(worst.color, worst.title)}\${label}\${writeWarnMark(g.containers)}</div>
           \${members}
           <div class="server">\${esc(g.server)}</div>
         </td>
@@ -3057,7 +3258,7 @@ app.get("/dashboard", (req, res) => {
       const detail = document.createElement('tr');
       detail.className = 'detail-row';
       detail.dataset.group = idx;
-      detail.innerHTML = \`<td colspan="5">\${detailPanel(g, idx)}</td>\`;
+      detail.innerHTML = \`<td colspan="5">\${ioPanel(g)}\${detailPanel(g, idx)}</td>\`;
 
       frag.appendChild(tr);
       if (g.containers.length > 1) {
